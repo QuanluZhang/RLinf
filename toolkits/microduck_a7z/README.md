@@ -145,3 +145,14 @@ sudo /home/radxa/microduck_env/bin/python3 toolkits/microduck_a7z/deploy_policy.
 4. **上层遥控与安全状态机（接入 `rpent` 的 Teleop / Safety Supervisor）**
    - 用 `rpent` 的手柄/ROS/RPC 速度话题替换 `get_key_nonblock()` 键盘输入；
    - 保留 `HOME_LOCK ↔ POLICY ↔ FALLEN` 状态机、启动倾角拦截锁、防摔断扭保护与 50 Hz 轨迹录包，方便持续做真机→仿真的 Sim2Real 闭环标定。
+
+---
+
+## 六、致谢（Acknowledgements）
+
+本硬件装机与真机部署工作参考并得益于以下开源社区项目与硬件文档：
+
+- [pollen-robotics/microduck_rl](https://github.com/pollen-robotics/microduck_rl)：官方 Microduck 开源机器人本体设计、强化学习环境与观测/动作契约。
+- [fanhao375/microduck-replica](https://github.com/fanhao375/microduck-replica) 与 [fanhao375/microduck-replica-cad](https://github.com/fanhao375/microduck-replica-cad)：飞特 HD-1910 + Radxa Cubie A7Z 硬件复刻 BOM、3D 打印 CAD/装配说明书、电控采购清单、散热及踩坑记录。
+- [UnitClaw/microduck-WWrobot](https://github.com/UnitClaw/microduck-WWrobot) 与 [tianjin66/microduck-step-3d-models-ai-stl](https://github.com/tianjin66/microduck-step-3d-models-ai-stl)：社区 Microduck 零件选型清单与逆向 3D 结构参考资料。
+- [Radxa Cubie A7Z 硬件与 40-Pin 文档](https://docs.radxa.com/en/cubie/a7z/hardware-use/hardware-info) 及 [微雪 Bus Servo Adapter (A) 接线文档](https://docs.waveshare.com/Bus_Servo_Adapter_A/Product-Wiring-Example)：板载 UART4 排针复用、供电与单线半双工总线舵机驱动板接线参考。
