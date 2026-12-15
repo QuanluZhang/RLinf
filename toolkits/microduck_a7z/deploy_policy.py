@@ -95,7 +95,11 @@ def main() -> None:
     ap.add_argument("--max-slew-deg", type=float, default=4.5, help="Per-step command slew limit in degrees.")
     ap.add_argument("--hw-kp", type=int, default=12, help="Leg servo volatile SRAM Kp (live keys: 1 / 2).")
     ap.add_argument("--hw-kd", type=int, default=60, help="Leg servo volatile SRAM Kd (live keys: 3 / 4).")
-    ap.add_argument("--com-trim", type=float, default=6.0, help="COM backward shift in deg (live keys: U / O).")
+    ap.add_argument("--com-trim", type=float, default=4.0, help="COM backward shift in deg (live keys: U / O).")
+    ap.add_argument("--cruise-bias", type=float, default=0.35, help="Walk-cruise upright ankle-bias cancel ratio.")
+    ap.add_argument("--yaw-kp", type=float, default=0.55, help="Closed-loop heading-hold P gain (rad/s per rad).")
+    ap.add_argument("--yaw-kd", type=float, default=0.12, help="Closed-loop heading-hold D gain on low-pass Wz.")
+    ap.add_argument("--no-yaw-hold", action="store_true", help="Disable closed-loop gyro straight-line heading hold.")
     ap.add_argument("--no-ankle-bias-cancel", action="store_true", help="Disable automatic upright ankle bias cancel.")
     ap.add_argument("--tlim", type=int, default=550, help="Body servo Torque_Limit Reg 48 (keep <= 550 for UBEC safety).")
     args = ap.parse_args()
@@ -180,8 +184,11 @@ def main() -> None:
         print("  [U / O]: 重心后移 / 前移 (±1° 髋踝联动，HOME_LOCK 下也能实时调，调完按 [I] 重锁 IMU)")
         print(f"  [- / =]: 调增益 gain (当前 {args.gain:.2f}，原生 1.00)     | [[ / ]]: 调平滑 ema (当前 {args.ema:.2f})")
         print(f"  [1 / 2]: 实时调腿部硬件 Kp (±2，当前 {args.hw_kp})        | [3 / 4]: 实时调腿部硬件 Kd (±5，当前 {args.hw_kd})")
-        print(f"  [T / G]: 调头部增益 head_gain (当前 {args.head_gain:.2f})     | [I]: 重锁 IMU 零点")
-        print("  [X]: 退回 HOME_LOCK | [R]: 防摔断扭后恢复 | [P / Esc / Ctrl+C]: 卸力退出并恢复原厂PD")
+        print(
+            f"  [T / G]: 调头部增益 head_gain (当前 {args.head_gain:.2f})     | "
+            f"[H]: 开关直线航向锁 (当前 {'开' if not args.no_yaw_hold else '关'})"
+        )
+        print("  [I]: 重锁 IMU 零点 | [X]: 退回 HOME_LOCK | [R]: 防摔断扭后恢复 | [P / Esc / Ctrl+C]: 卸力退出并恢复原厂PD")
 
         old_term = termios.tcgetattr(sys.stdin.fileno())
         tty.setcbreak(sys.stdin.fileno())
@@ -193,6 +200,10 @@ def main() -> None:
         hw_kp = int(args.hw_kp)
         hw_kd = int(args.hw_kd)
         vx, vy, vyaw = 0.0, 0.0, 0.0
+        yaw_hold = not args.no_yaw_hold
+        yaw_err = 0.0
+        wz_lpf = 0.0
+        vyaw_eff = 0.0
         fade_in = 0.0
         stand_bias_w = 1.0
         was_walking = False
@@ -215,7 +226,7 @@ def main() -> None:
         loop_cnt = 0
 
         def enter_policy() -> bool:
-            nonlocal mode, fade_in
+            nonlocal mode, fade_in, yaw_err, wz_lpf, vyaw_eff
             if abs(proj_g[0]) > 0.12 or abs(proj_g[1]) > 0.12:
                 print(
                     f"\n[拦截] 当前 IMU 偏斜 g=({proj_g[0]:+.2f},{proj_g[1]:+.2f})，"
@@ -224,6 +235,9 @@ def main() -> None:
                 return False
             mode = "POLICY"
             fade_in = 0.0
+            yaw_err = 0.0
+            wz_lpf = 0.0
+            vyaw_eff = 0.0
             last_action[:] = 0.0
             ema_action[:] = 0.0
             prev_cmd_q[:] = 0.0
@@ -283,6 +297,10 @@ def main() -> None:
                     head_gain = min(1.00, round(head_gain + 0.10, 2))
                 elif c == "g":
                     head_gain = max(0.00, round(head_gain - 0.10, 2))
+                elif c == "h":
+                    yaw_hold = not yaw_hold
+                    yaw_err = 0.0
+                    wz_lpf = 0.0
                 elif ch == "1":
                     hw_kp = max(8, hw_kp - 2)
                     bus.set_pd(hw_kp, hw_kd, leg_only=True)
@@ -298,6 +316,9 @@ def main() -> None:
                 elif c == "x" and mode != "FALLEN":
                     mode = "HOME_LOCK"
                     vx = vy = vyaw = 0.0
+                    yaw_err = 0.0
+                    wz_lpf = 0.0
+                    vyaw_eff = 0.0
                 elif c == "i" and mode != "FALLEN":
                     p_base = imu.calibrate(samples=30)
                     print(f"\n[IMU 重锁] proj_grav={np.array2string(p_base, precision=3)}")
@@ -313,6 +334,9 @@ def main() -> None:
                     prev_cmd_q[:] = 0.0
                     mode = "HOME_LOCK"
                     vx = vy = vyaw = 0.0
+                    yaw_err = 0.0
+                    wz_lpf = 0.0
+                    vyaw_eff = 0.0
 
             cur_home = get_trimmed_home()
             cur_pos = bus.sync_read_positions(cur_pos)
@@ -343,12 +367,24 @@ def main() -> None:
                     continue
 
                 fade_in = min(1.0, fade_in + 0.08)
+                # Closed-loop gyro heading hold when walking straight (vyaw == 0):
+                # low-pass filtered Wz + gentle +/-0.28 clamp trims steady drift without jerking steps.
+                wz_lpf = 0.15 * float(gyro[2]) + 0.85 * wz_lpf
+                if yaw_hold and abs(vyaw) < 1e-3 and (abs(vx) > 0.05 or abs(vy) > 0.02):
+                    yaw_err = float(np.clip(yaw_err + float(gyro[2]) * dt, -0.8, 0.8))
+                    vyaw_eff = float(
+                        np.clip(-float(args.yaw_kp) * yaw_err - float(args.yaw_kd) * wz_lpf, -0.28, 0.28)
+                    )
+                else:
+                    yaw_err = 0.0
+                    vyaw_eff = vyaw
+
                 obs[0, 0:3] = gyro
                 obs[0, 3:6] = proj_g
                 obs[0, 6:20] = q_rel
                 obs[0, 20:34] = dq
                 obs[0, 34:48] = last_action
-                obs[0, 48:51] = [vx, vy, vyaw]
+                obs[0, 48:51] = [vx, vy, vyaw_eff]
                 obs[0, 51:55] = 0.0
                 obs[0, 55:61] = 0.0
 
@@ -371,7 +407,12 @@ def main() -> None:
                         walk_kick_rem = max(0.0, walk_kick_rem - dt)
                         target_bias_w = 0.0
                     else:
-                        target_bias_w = 0.85 if vx >= 0.15 else 1.0
+                        if vx >= 0.22:
+                            target_bias_w = max(0.0, float(args.cruise_bias) - 0.15)
+                        elif vx >= 0.15:
+                            target_bias_w = float(args.cruise_bias)
+                        else:
+                            target_bias_w = 1.0
                 if stand_bias_w < target_bias_w:
                     stand_bias_w = min(target_bias_w, stand_bias_w + 0.06)
                 else:
@@ -393,7 +434,7 @@ def main() -> None:
                 full_trace.append(
                     {
                         "t": round(t_loop, 4),
-                        "v": [round(vx, 2), round(vy, 2), round(vyaw, 2)],
+                        "v": [round(vx, 2), round(vy, 2), round(vyaw_eff, 2)],
                         "g": [round(float(x), 4) for x in proj_g],
                         "w": [round(float(x), 4) for x in gyro],
                         "q": [round(float(x), 4) for x in q_rel],
@@ -412,9 +453,10 @@ def main() -> None:
             loop_cnt += 1
             if loop_cnt % 5 == 0:
                 tag = "WALK" if (mode == "POLICY" and (abs(vx) > 0 or abs(vy) > 0 or abs(vyaw) > 0)) else mode
+                yh_str = f"yh={math.degrees(yaw_err):+3.0f}°" if yaw_hold else "yh=OFF"
                 sys.stdout.write(
-                    f"\r[{tag:9s}] v=({vx:+.2f},{vy:+.2f},{vyaw:+.2f}) g=({proj_g[0]:+.2f},{proj_g[1]:+.2f}) | "
-                    f"PD=({hw_kp},{hw_kd}) tr={com_trim_deg:+.0f} gn={gain:.2f} | "
+                    f"\r[{tag:9s}] v=({vx:+.2f},{vy:+.2f},{vyaw_eff:+.2f}) g=({proj_g[0]:+.2f},{proj_g[1]:+.2f}) | "
+                    f"{yh_str} tr={com_trim_deg:+.0f} gn={gain:.2f} | "
                     f"{loop_ms:4.1f}ms miss={bus.read_miss} i2c={imu.i2c_err}  "
                 )
                 sys.stdout.flush()
